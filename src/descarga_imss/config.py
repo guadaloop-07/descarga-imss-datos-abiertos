@@ -10,6 +10,9 @@ from pathlib import Path
 API_DEFAULT = "https://datos.imss.gob.mx/api/3/action"
 ENV_CONFIG = "DESCARGA_IMSS_CONFIG"
 ENV_DESTINO = "DESCARGA_IMSS_DESTINO"
+# Segundos entre un archivo y el siguiente. El firewall del portal bloquea por unos
+# minutos al detectar descargas seguidas (ocurrió tras ~570 MB en 1 minuto).
+PAUSA_DEFAULT = 180.0
 
 
 class ErrorConfig(Exception):
@@ -22,6 +25,7 @@ class Config:
     punto_montaje: Path | None
     api: str
     origen: str  # de dónde salió la configuración, para la bitácora
+    pausa_entre_archivos_s: float = PAUSA_DEFAULT
 
 
 def _candidatos(ruta_cli: str | None) -> list[Path]:
@@ -57,6 +61,7 @@ def cargar(ruta_cli: str | None = None, destino_cli: str | None = None) -> Confi
         punto_montaje=Path(montaje).expanduser() if montaje else None,
         api=(datos.get("api") or API_DEFAULT).rstrip("/"),
         origen=origen,
+        pausa_entre_archivos_s=float(datos.get("pausa_entre_archivos_s", PAUSA_DEFAULT)),
     )
 
 

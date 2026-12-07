@@ -30,6 +30,7 @@ cp config.example.toml config.toml   # y ajusta las rutas
 destino = "/media/guadalupe-castillo/IIEG/imss_datos_abiertos/asg"
 punto_montaje = "/media/guadalupe-castillo/IIEG"   # "" para no validar
 api = "https://datos.imss.gob.mx/api/3/action"
+pausa_entre_archivos_s = 180                       # ver «Límite de uso del portal»
 ```
 
 Si `punto_montaje` está definido y el disco no está conectado, el programa se detiene en
@@ -46,7 +47,12 @@ descarga-imss asg --anios 2020-2026          # por años (también 1997,2000,202
 descarga-imss asg --periodos 2024-01:2024-06 # por meses (AAAA-MM, inclusive)
 descarga-imss asg --ultimo                   # el corte más reciente (--ultimo 3: los 3 últimos)
 descarga-imss asg --verificar                # recalcula SHA-256 contra el manifiesto
+descarga-imss asg --todo --max-archivos 30   # por tandas de 30 archivos
+descarga-imss asg --todo --pausa 300         # 5 minutos entre archivos
 ```
+
+Códigos de salida: `0` bien, `1` algún archivo falló, `2` error de configuración,
+`3` el portal limitó el acceso (esperar y volver a correr).
 
 Se puede volver a correr cualquier comando las veces que sea necesario: solo descarga lo
 que falta, lo que se interrumpió o lo que el IMSS volvió a publicar.
@@ -88,9 +94,40 @@ sobrescribe con la versión nueva y el manifiesto conserva la fila de la versió
 - Cada archivo se baja a `<nombre>.part` y solo reemplaza al anterior cuando terminó
   completo; una falla nunca deja un CSV a medias ni borra la versión previa.
 - Si la conexión se corta, reintenta con espera creciente y reanuda desde donde se quedó.
-- Si fallan 3 archivos seguidos (portal caído o bloqueando), se detiene en lugar de
-  intentar todos los restantes; al volver a correr el comando continúa donde se quedó.
+- Si el portal responde 403/429 se detiene de inmediato; si fallan 3 archivos seguidos
+  por otras causas, también. Al volver a correr el comando continúa donde se quedó.
 - Un archivo `.descarga.lock` impide dos ejecuciones simultáneas sobre la misma carpeta.
+
+## Límite de uso del portal
+
+El firewall del portal bloquea temporalmente (HTTP 403) las conexiones que descargan
+muchos archivos seguidos: el 2026-12-07 bloqueó tras dos archivos (~570 MB en un
+minuto) y liberó el acceso unos 5 minutos después. Por eso:
+
+- Entre un archivo y el siguiente se espera `pausa_entre_archivos_s` (180 s por
+  defecto; `--pausa` lo cambia para una ejecución). Con 180 s, el catálogo completo
+  tarda alrededor de un día.
+- Al primer 403 o 429 se detiene **toda** la ejecución sin reintentar (reintentar
+  prolonga el bloqueo) y sale con código 3. Basta volver a correr el mismo comando
+  más tarde: continúa donde se quedó.
+- `--max-archivos N` permite bajar el catálogo por tandas en días distintos.
+
+## Descargas largas en segundo plano
+
+Para que la descarga siga aunque se cierre la terminal, y que el equipo no se suspenda
+mientras corre, se puede lanzar como servicio de usuario de systemd:
+
+```bash
+systemd-run --user --unit=descarga-asg \
+  --working-directory="$PWD" \
+  systemd-inhibit --what=sleep:idle --why="Descarga ASG IMSS" \
+  .venv/bin/descarga-imss asg --todo
+
+journalctl --user -u descarga-asg -f     # ver el avance
+systemctl --user stop descarga-asg       # detenerla (lo ya descargado queda registrado)
+```
+
+El servicio termina si se cierra la sesión del usuario o se apaga el equipo.
 
 ## Notas sobre la fuente
 
