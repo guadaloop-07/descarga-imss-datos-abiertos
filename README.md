@@ -134,6 +134,27 @@ systemctl --user stop descarga-asg       # detenerla (lo ya descargado queda reg
 
 El servicio termina si se cierra la sesión del usuario o se apaga el equipo.
 
+## Copia previa («DATOS IMSS»)
+
+`scripts/integrar_copia_previa.py` documenta e integra un respaldo previo de los CSV
+(descargados a mano por la administración anterior, sin registro):
+
+```bash
+# 1. Solo lectura: tamaño, fecha de modificación, llegada al disco y SHA-256 de cada CSV
+.venv/bin/python -I scripts/integrar_copia_previa.py inventario --copia "<DATOS IMSS>"
+# 2. Simula: dictamen de cada archivo frente al catálogo y a la descarga trazable
+.venv/bin/python -I scripts/integrar_copia_previa.py integrar --copia "<DATOS IMSS>" --nueva <destino>
+# 3. Aplica: mueve versiones cambiadas a _versiones_anteriores/, copia las nuevas
+#    (verificando SHA-256) y escribe manifiesto_datos_imss.csv y LEEME.txt
+.venv/bin/python -I scripts/integrar_copia_previa.py integrar --copia "<DATOS IMSS>" --nueva <destino> --ejecutar
+```
+
+En los archivos del respaldo la fecha de descarga se **infiere** de la fecha de
+modificación (`tipo_fecha_descarga = inferida_de_fecha_modificacion`); en los que vienen
+de la descarga trazable, se **registró** al descargar. Cuando hay descarga trazable de un
+archivo, manda el SHA-256; si no, solo se compara el tamaño contra el catálogo. El paso
+`integrar` se puede volver a correr conforme avance la descarga completa.
+
 ## Notas sobre la fuente
 
 - Algunos nombres traen fechas inexistentes (p. ej. `asg-2010-02-29.csv`); se conservan
