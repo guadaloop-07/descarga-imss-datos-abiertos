@@ -49,6 +49,7 @@ descarga-imss asg --ultimo                   # el corte más reciente (--ultimo 
 descarga-imss asg --verificar                # recalcula SHA-256 contra el manifiesto
 descarga-imss asg --todo --max-archivos 30   # por tandas de 30 archivos
 descarga-imss asg --todo --pausa 300         # 5 minutos entre archivos
+descarga-imss asg --todo --esperar-bloqueos  # si el portal bloquea, espera y sigue
 ```
 
 Códigos de salida: `0` bien, `1` algún archivo falló, `2` error de configuración,
@@ -110,6 +111,10 @@ minuto) y liberó el acceso unos 5 minutos después. Por eso:
 - Al primer 403 o 429 se detiene **toda** la ejecución sin reintentar (reintentar
   prolonga el bloqueo) y sale con código 3. Basta volver a correr el mismo comando
   más tarde: continúa donde se quedó.
+- Con `--esperar-bloqueos`, en lugar de detenerse espera 30 min y prueba el mismo
+  archivo con una sola petición; si sigue bloqueado duplica la espera (1 h, 2 h, hasta
+  4 h). Cada bloqueo queda en la bitácora con su hora. Es el modo recomendado para
+  descargas largas en segundo plano.
 - `--max-archivos N` permite bajar el catálogo por tandas en días distintos.
 
 ## Descargas largas en segundo plano
@@ -121,7 +126,7 @@ mientras corre, se puede lanzar como servicio de usuario de systemd:
 systemd-run --user --unit=descarga-asg \
   --working-directory="$PWD" \
   systemd-inhibit --what=sleep:idle --why="Descarga ASG IMSS" \
-  .venv/bin/descarga-imss asg --todo
+  .venv/bin/descarga-imss asg --todo --pausa 600 --esperar-bloqueos
 
 journalctl --user -u descarga-asg -f     # ver el avance
 systemctl --user stop descarga-asg       # detenerla (lo ya descargado queda registrado)

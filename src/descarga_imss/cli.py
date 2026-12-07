@@ -5,6 +5,7 @@ import argparse
 import logging
 import os
 import sys
+import time
 from datetime import datetime, timezone
 
 from . import __version__, ckan, cliente, config, descarga, seleccion
@@ -24,6 +25,7 @@ ejemplos:
   descarga-imss asg --verificar                recalcula SHA-256 contra el manifiesto
   descarga-imss asg --todo --max-archivos 30   por tandas de 30 archivos
   descarga-imss asg --todo --pausa 300         5 minutos entre archivos
+  descarga-imss asg --todo --esperar-bloqueos  si el portal bloquea, espera y sigue
 
 códigos de salida: 0 bien, 1 algún archivo falló, 2 error de configuración,
 3 el portal limitó el acceso (403/429): esperar y volver a correr
@@ -59,6 +61,9 @@ def _argumentos(argv=None) -> argparse.Namespace:
                           f"default {config.PAUSA_DEFAULT:.0f})")
     asg.add_argument("--max-archivos", type=int, metavar="N",
                      help="descargar a lo más N archivos en esta ejecución")
+    asg.add_argument("--esperar-bloqueos", action="store_true",
+                     help="si el portal responde 403/429, esperar (30 min, 1 h, 2 h, "
+                          "hasta 4 h) y seguir, en lugar de detenerse")
     return p.parse_args(argv)
 
 
@@ -111,7 +116,7 @@ def main(argv=None) -> int:
             return 1 if problemas else 0
 
         with descarga.bloqueo(cfg.destino):
-            catalogo = ckan.consultar(cfg.api, cfg.destino / CARPETA_CATALOGOS)
+            catalogo = _consultar_catalogo(cfg, args.esperar_bloqueos)
             log.info("Catálogo: %d CSV publicados; copia en %s",
                      len(catalogo.recursos), catalogo.ruta_copia)
             elegidos = _seleccionar(args, catalogo.recursos)
@@ -126,11 +131,15 @@ def main(argv=None) -> int:
             pausa = args.pausa if args.pausa is not None else cfg.pausa_entre_archivos_s
             log.info("Pausa entre archivos: %.0f s", pausa)
             cuenta = descarga.ejecutar(elegidos, catalogo, cfg.destino, args.reintentos,
-                                       pausa_s=pausa, max_archivos=args.max_archivos)
+                                       pausa_s=pausa, max_archivos=args.max_archivos,
+                                       esperar_bloqueos=args.esperar_bloqueos)
         motivo = (" (detenido: el portal limitó el acceso)" if cuenta["bloqueado"]
                   else " (detenido por fallas)" if cuenta["abortado"] else "")
         log.info("Terminado%s: %d descargados, %d ya al día, %d con error",
                  motivo, cuenta["ok"], cuenta["al_dia"], cuenta["error"])
+        if cuenta["esperas_bloqueo"]:
+            log.info("El portal bloqueó %d vez/veces durante la ejecución",
+                     cuenta["esperas_bloqueo"])
         if cuenta["pendientes_despues"]:
             log.info("Quedan %d archivo(s) para la siguiente tanda",
                      cuenta["pendientes_despues"])
@@ -141,7 +150,7 @@ def main(argv=None) -> int:
     except cliente.ErrorCliente as e:
         if not log.handlers:
             _configurar_bitacora(None)
-        if e.http_status in descarga.HTTP_BLOQUEO or "403" in str(e):
+        if _es_bloqueo(e):
             log.error("El portal limitó el acceso al consultar el catálogo (%s). Espera un "
                       "rato y vuelve a intentar.", e)
             return 3
@@ -156,6 +165,28 @@ def main(argv=None) -> int:
         log.error("Interrumpido. Lo ya descargado quedó registrado; vuelve a correr "
                   "el mismo comando para continuar.")
         return 130
+
+
+def _es_bloqueo(e: cliente.ErrorCliente) -> bool:
+    return e.http_status in descarga.HTTP_BLOQUEO or "error: 403" in str(e) \
+        or "error: 429" in str(e)
+
+
+def _consultar_catalogo(cfg: config.Config, esperar_bloqueos: bool,
+                        dormir=time.sleep) -> ckan.Catalogo:
+    """Consulta el catálogo; con esperar_bloqueos, espera si el portal bloquea."""
+    n = 0
+    while True:
+        try:
+            return ckan.consultar(cfg.api, cfg.destino / CARPETA_CATALOGOS)
+        except cliente.ErrorCliente as e:
+            if not (esperar_bloqueos and _es_bloqueo(e)):
+                raise
+            espera = descarga.espera_tras_bloqueo(n)
+            n += 1
+            log.warning("El portal bloqueó la consulta del catálogo; espera de %.0f min",
+                        espera / 60)
+            dormir(espera)
 
 
 def _listar(args, cfg: config.Config, carpeta_ok: bool) -> int:
