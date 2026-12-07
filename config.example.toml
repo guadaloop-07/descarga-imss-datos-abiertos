@@ -1,0 +1,12 @@
+# Copia este archivo como config.toml (no se versiona) y ajusta las rutas.
+
+# Carpeta donde se guardan los CSV, el manifiesto, los catálogos y las bitácoras.
+destino = "/media/guadalupe-castillo/IIEG/imss_datos_abiertos/asg"
+
+# Si el destino está en un disco externo, indica su punto de montaje:
+# el programa se detiene si el disco no está montado, en lugar de escribir
+# en una carpeta vacía del disco local. Déjalo vacío ("") para no validar.
+punto_montaje = "/media/guadalupe-castillo/IIEG"
+
+# API CKAN del portal de datos abiertos del IMSS.
+api = "https://datos.imss.gob.mx/api/3/action"

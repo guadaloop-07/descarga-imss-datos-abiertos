@@ -221,3 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# descarga-imss: configuración local y datos (los datos viven fuera del repo)
+/config.toml
+*.csv
+*.csv.part
+_catalogos/
+_bitacoras/
+.descarga.lock
