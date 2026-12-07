@@ -163,21 +163,37 @@ def plan(recursos: list[Recurso], carpeta: Path) -> list[tuple[Recurso, str | No
             for r in recursos]
 
 
+# Espera tras un bloqueo del portal con --esperar-bloqueos: 30 min, 1 h, 2 h, 4 h, 4 h…
+ESPERA_BLOQUEO_INICIAL_S = 30 * 60
+ESPERA_BLOQUEO_MAXIMA_S = 4 * 60 * 60
+
+
+def espera_tras_bloqueo(n: int, inicial: float = ESPERA_BLOQUEO_INICIAL_S,
+                        maxima: float = ESPERA_BLOQUEO_MAXIMA_S) -> float:
+    """Segundos a esperar tras el n-ésimo bloqueo seguido (n empieza en 0)."""
+    return min(maxima, inicial * 2 ** n)
+
+
 def ejecutar(recursos: list[Recurso], catalogo: Catalogo, carpeta: Path,
              reintentos: int = 5, max_fallas_seguidas: int = 3, pausa_s: float = 0,
-             max_archivos: int | None = None, dormir=time.sleep) -> dict[str, int]:
+             max_archivos: int | None = None, esperar_bloqueos: bool = False,
+             dormir=time.sleep) -> dict[str, int]:
     """Descarga los recursos pendientes y registra cada intento en el manifiesto.
 
     - Espera `pausa_s` segundos entre un archivo y el siguiente, para no exceder
       el límite de uso del portal.
     - Descarga a lo más `max_archivos` en esta ejecución (por tandas).
-    - Se detiene de inmediato si el portal responde 403/429 (bloqueo), y también si
-      fallan `max_fallas_seguidas` archivos seguidos por otras causas."""
+    - Si el portal responde 403/429 (bloqueo):
+        * sin `esperar_bloqueos`, se detiene de inmediato;
+        * con `esperar_bloqueos`, espera (30 min, 1 h, 2 h, hasta 4 h) y vuelve a
+          intentar el mismo archivo con una sola petición, sin limite de esperas.
+    - Se detiene si fallan `max_fallas_seguidas` archivos seguidos por otras causas."""
     ruta_manifiesto = carpeta / manifiesto.NOMBRE
     pendientes = [(r, m) for r, m in plan(recursos, carpeta) if m]
     cuenta = {"seleccionados": len(recursos), "al_dia": len(recursos) - len(pendientes),
               "ok": 0, "error": 0, "abortado": 0, "bloqueado": 0,
-              "pendientes_despues": 0}
+              "pendientes_despues": 0, "esperas_bloqueo": 0}
+    bloqueos_seguidos = 0
     if max_archivos is not None and len(pendientes) > max_archivos:
         cuenta["pendientes_despues"] = len(pendientes) - max_archivos
         pendientes = pendientes[:max_archivos]
@@ -194,50 +210,30 @@ def ejecutar(recursos: list[Recurso], catalogo: Catalogo, carpeta: Path,
         destino = carpeta / r.nombre
         mb = (r.tamano or 0) / 1e6
         log.info("[%d/%d] %s (%.0f MB, %s)", i, len(pendientes), r.nombre, mb, motivo)
-        inicio = datetime.now(timezone.utc)
-        fila = {
-            "fecha_descarga_utc": inicio.isoformat(timespec="seconds"),
-            "fecha_descarga_local": inicio.astimezone().isoformat(timespec="seconds"),
-            "dataset": r.dataset,
-            "recurso_id": r.recurso_id,
-            "archivo": r.nombre,
-            "url_descarga": r.url,
-            "url_catalogo": catalogo.url_consulta,
-            "catalogo_local": (str(catalogo.ruta_copia.relative_to(carpeta))
-                               if catalogo.ruta_copia and catalogo.ruta_copia.is_relative_to(carpeta)
-                               else str(catalogo.ruta_copia or "")),
-            "last_modified_fuente": r.last_modified,
-            "tamano_catalogo_bytes": r.tamano if r.tamano is not None else "",
-            "motivo": motivo,
-            "ruta_local": str(destino),
-            "version_programa": __version__,
-            "cliente_http": cliente_http,
-        }
-        try:
-            res = descargar_archivo(r.url, destino, r.tamano, reintentos=reintentos)
-            estado = "ok" if r.tamano is None or res.tamano == r.tamano else "tamano_distinto"
-            fila.update(http_status=res.http_status, tamano_descargado_bytes=res.tamano,
-                        sha256=res.sha256, etag_fuente=res.etag, estado=estado)
-            if estado == "ok":
-                cuenta["ok"] += 1
-            else:
-                cuenta["error"] += 1
-                log.warning("    tamaño descargado %d ≠ catálogo %d", res.tamano, r.tamano)
-        except ErrorBloqueo as e:
+        while True:
+            fila, bloqueo = _intentar(r, motivo, destino, catalogo, carpeta, reintentos,
+                                      cliente_http)
+            if bloqueo and esperar_bloqueos:
+                espera = espera_tras_bloqueo(bloqueos_seguidos)
+                bloqueos_seguidos += 1
+                cuenta["esperas_bloqueo"] += 1
+                log.warning("    BLOQUEO: %s. Espera de %.0f min y se reintenta %s",
+                            bloqueo, espera / 60, r.nombre)
+                dormir(espera)
+                continue
+            break
+        if fila["estado"] == "ok":
+            bloqueos_seguidos = 0
+            cuenta["ok"] += 1
+        else:
             cuenta["error"] += 1
-            cuenta["bloqueado"] = 1
-            fila["estado"] = f"error: {e}"
-            log.error("    BLOQUEO: %s", e)
-        except ErrorDescarga as e:
-            cuenta["error"] += 1
-            fila["estado"] = f"error: {e}"
-            log.error("    ERROR: %s", e)
-        fila["duracion_s"] = round((datetime.now(timezone.utc) - inicio).total_seconds(), 1)
         manifiesto.agregar(ruta_manifiesto, fila)
-        if cuenta["bloqueado"]:
+        if bloqueo:
+            cuenta["bloqueado"] = 1
+            log.error("    BLOQUEO: %s", bloqueo)
             log.error("Se detiene la descarga: el portal limitó el acceso. Espera un rato "
-                      "(suele levantarse en minutos u horas) y vuelve a correr el comando; "
-                      "considera aumentar la pausa entre archivos.")
+                      "(suele levantarse en minutos u horas) y vuelve a correr el comando, "
+                      "o usa --esperar-bloqueos para que espere sola.")
             break
         seguidas = 0 if fila["estado"] == "ok" else seguidas + 1
         if max_fallas_seguidas and seguidas >= max_fallas_seguidas:
@@ -246,6 +242,47 @@ def ejecutar(recursos: list[Recurso], catalogo: Catalogo, carpeta: Path,
                       "bitácora y vuelve a correr el comando para continuar.", seguidas)
             break
     return cuenta
+
+
+def _intentar(r: Recurso, motivo: str, destino: Path, catalogo: Catalogo, carpeta: Path,
+              reintentos: int, cliente_http: str) -> tuple[dict, str | None]:
+    """Un intento de descarga de un recurso. Devuelve la fila del manifiesto y, si
+    el portal bloqueó, la descripción del bloqueo (si no, None)."""
+    inicio = datetime.now(timezone.utc)
+    fila = {
+        "fecha_descarga_utc": inicio.isoformat(timespec="seconds"),
+        "fecha_descarga_local": inicio.astimezone().isoformat(timespec="seconds"),
+        "dataset": r.dataset,
+        "recurso_id": r.recurso_id,
+        "archivo": r.nombre,
+        "url_descarga": r.url,
+        "url_catalogo": catalogo.url_consulta,
+        "catalogo_local": (str(catalogo.ruta_copia.relative_to(carpeta))
+                           if catalogo.ruta_copia and catalogo.ruta_copia.is_relative_to(carpeta)
+                           else str(catalogo.ruta_copia or "")),
+        "last_modified_fuente": r.last_modified,
+        "tamano_catalogo_bytes": r.tamano if r.tamano is not None else "",
+        "motivo": motivo,
+        "ruta_local": str(destino),
+        "version_programa": __version__,
+        "cliente_http": cliente_http,
+    }
+    bloqueo = None
+    try:
+        res = descargar_archivo(r.url, destino, r.tamano, reintentos=reintentos)
+        estado = "ok" if r.tamano is None or res.tamano == r.tamano else "tamano_distinto"
+        fila.update(http_status=res.http_status, tamano_descargado_bytes=res.tamano,
+                    sha256=res.sha256, etag_fuente=res.etag, estado=estado)
+        if estado != "ok":
+            log.warning("    tamaño descargado %d ≠ catálogo %d", res.tamano, r.tamano)
+    except ErrorBloqueo as e:
+        bloqueo = str(e)
+        fila["estado"] = f"error: {e}"
+    except ErrorDescarga as e:
+        fila["estado"] = f"error: {e}"
+        log.error("    ERROR: %s", e)
+    fila["duracion_s"] = round((datetime.now(timezone.utc) - inicio).total_seconds(), 1)
+    return fila, bloqueo
 
 
 def verificar(carpeta: Path) -> list[tuple[str, str]]:

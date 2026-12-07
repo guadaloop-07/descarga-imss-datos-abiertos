@@ -14,6 +14,7 @@ CONTENIDO = bytes(range(256)) * 4096  # 1 MiB
 class Servidor(http.server.BaseHTTPRequestHandler):
     """Sirve CONTENIDO con soporte de Range; puede cortar la conexión a la mitad."""
     cortes_restantes = 0
+    bloqueos_restantes = 0
     contenido = CONTENIDO
 
     def log_message(self, *a):
@@ -22,6 +23,10 @@ class Servidor(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ("/404", "/403"):
             self.send_error(int(self.path[1:]))
+            return
+        if self.path == "/a-veces-403" and Servidor.bloqueos_restantes > 0:
+            Servidor.bloqueos_restantes -= 1
+            self.send_error(403)
             return
         datos, desde = self.contenido, 0
         rango = self.headers.get("Range")
@@ -58,6 +63,7 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self.tmp.name)
         Servidor.cortes_restantes = 0
+        Servidor.bloqueos_restantes = 0
         Servidor.contenido = CONTENIDO
 
     def tearDown(self):
@@ -167,6 +173,24 @@ class TestLote(Base):
         # en la siguiente ejecución se vuelve a intentar
         self.assertEqual(descarga.plan(rs, self.dir)[0][1], "nuevo")
 
+    def test_esperar_bloqueos_espera_y_sigue(self):
+        base = self.url.rsplit("/", 1)[0]
+        rs = self._varios(2, f"{base}/a-veces-403")
+        Servidor.bloqueos_restantes = 3
+        esperas = []
+        c = descarga.ejecutar(rs, self._catalogo(rs), self.dir, pausa_s=600,
+                              esperar_bloqueos=True, dormir=esperas.append)
+        self.assertEqual((c["ok"], c["error"], c["bloqueado"], c["esperas_bloqueo"]),
+                         (2, 0, 0, 3))
+        # 30 min, 1 h, 2 h; luego la pausa normal entre archivos
+        self.assertEqual(esperas, [1800, 3600, 7200, 600])
+        filas = manifiesto.leer(self.dir / manifiesto.NOMBRE)
+        self.assertEqual([f["estado"] for f in filas], ["ok", "ok"])  # sin filas de bloqueo
+
+    def test_espera_tras_bloqueo_tiene_tope(self):
+        self.assertEqual([descarga.espera_tras_bloqueo(n) / 60 for n in range(6)],
+                         [30, 60, 120, 240, 240, 240])
+
     def test_pausa_entre_archivos(self):
         rs = self._varios(3)
         esperas = []
@@ -195,6 +219,24 @@ class TestLote(Base):
                 with descarga.bloqueo(self.dir):
                     pass
         self.assertFalse((self.dir / descarga.NOMBRE_BLOQUEO).exists())
+
+
+class TestCatalogoConEspera(unittest.TestCase):
+    def test_consulta_espera_si_bloquea(self):
+        from descarga_imss import cli, cliente
+        error = cliente.ErrorCliente(
+            "curl salió con código 22: curl: (22) The requested URL returned error: 403",
+            codigo_curl=22)
+        cat = object()
+        with tempfile.TemporaryDirectory() as d:
+            cfg = config.Config(Path(d), None, "https://api", "prueba")
+            esperas = []
+            with mock.patch.object(ckan, "consultar", side_effect=[error, error, cat]):
+                self.assertIs(cli._consultar_catalogo(cfg, True, esperas.append), cat)
+            self.assertEqual(esperas, [1800, 3600])
+            with mock.patch.object(ckan, "consultar", side_effect=[error]):
+                with self.assertRaises(cliente.ErrorCliente):
+                    cli._consultar_catalogo(cfg, False, esperas.append)
 
 
 class TestConfig(unittest.TestCase):
