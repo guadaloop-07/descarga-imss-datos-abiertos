@@ -20,8 +20,8 @@ class Servidor(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        if self.path == "/404":
-            self.send_error(404)
+        if self.path in ("/404", "/403"):
+            self.send_error(int(self.path[1:]))
             return
         datos, desde = self.contenido, 0
         rango = self.headers.get("Range")
@@ -150,6 +150,38 @@ class TestLote(Base):
         self.assertTrue(filas[0]["estado"].startswith("error: HTTP 404"))
         self.assertTrue(filas[0]["cliente_http"].startswith("curl "))
 
+    def _varios(self, n, url=None):
+        return [ckan.Recurso("asg-2026", f"id-{i}", f"asg-2026-{i:02d}-01.csv", url or self.url,
+                             len(CONTENIDO), "x", (2026, i, 1)) for i in range(1, n + 1)]
+
+    def test_bloqueo_403_detiene_todo_sin_reintentar(self):
+        base = self.url.rsplit("/", 1)[0]
+        rs = self._varios(4, f"{base}/403")
+        with mock.patch("time.sleep") as dormir:
+            c = descarga.ejecutar(rs, self._catalogo(rs), self.dir, pausa_s=0)
+        dormir.assert_not_called()  # ni reintentos ni pausas
+        self.assertEqual((c["bloqueado"], c["error"], c["ok"]), (1, 1, 0))
+        filas = manifiesto.leer(self.dir / manifiesto.NOMBRE)
+        self.assertEqual(len(filas), 1)  # no intentó los demás
+        self.assertIn("403", filas[0]["estado"])
+        # en la siguiente ejecución se vuelve a intentar
+        self.assertEqual(descarga.plan(rs, self.dir)[0][1], "nuevo")
+
+    def test_pausa_entre_archivos(self):
+        rs = self._varios(3)
+        esperas = []
+        c = descarga.ejecutar(rs, self._catalogo(rs), self.dir, pausa_s=120,
+                              dormir=esperas.append)
+        self.assertEqual(c["ok"], 3)
+        self.assertEqual(esperas, [120, 120])  # entre archivos, no antes del primero
+
+    def test_max_archivos_por_tanda(self):
+        rs = self._varios(5)
+        c = descarga.ejecutar(rs, self._catalogo(rs), self.dir, max_archivos=2)
+        self.assertEqual((c["ok"], c["pendientes_despues"]), (2, 3))
+        c = descarga.ejecutar(rs, self._catalogo(rs), self.dir, max_archivos=2)
+        self.assertEqual((c["ok"], c["al_dia"], c["pendientes_despues"]), (2, 2, 1))
+
     def test_verificar_detecta_alteracion(self):
         r = self._recurso()
         descarga.ejecutar([r], self._catalogo([r]), self.dir)
@@ -182,6 +214,10 @@ class TestConfig(unittest.TestCase):
             self.assertEqual(str(config.cargar(str(toml)).destino), "/de/archivo")
             self.assertEqual(str(config.cargar(str(toml), "/de/cli").destino), "/de/cli")
             self.assertIsNone(config.cargar(str(toml)).punto_montaje)
+            self.assertEqual(config.cargar(str(toml)).pausa_entre_archivos_s,
+                             config.PAUSA_DEFAULT)
+            toml.write_text('destino = "/x"\npausa_entre_archivos_s = 60\n', encoding="utf-8")
+            self.assertEqual(config.cargar(str(toml)).pausa_entre_archivos_s, 60.0)
 
 
 if __name__ == "__main__":

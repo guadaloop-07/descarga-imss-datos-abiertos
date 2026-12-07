@@ -10,3 +10,7 @@ punto_montaje = "/media/guadalupe-castillo/IIEG"
 
 # API CKAN del portal de datos abiertos del IMSS.
 api = "https://datos.imss.gob.mx/api/3/action"
+
+# Segundos de espera entre un archivo y el siguiente. El firewall del portal
+# bloquea temporalmente (HTTP 403) si detecta muchas descargas seguidas.
+pausa_entre_archivos_s = 180

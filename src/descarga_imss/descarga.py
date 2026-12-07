@@ -29,6 +29,10 @@ class ErrorPermanente(ErrorDescarga):
     """Error que no se arregla reintentando (p. ej. 404)."""
 
 
+class ErrorBloqueo(ErrorDescarga):
+    """El portal rechazó la petición por límite de uso (403/429): hay que parar todo."""
+
+
 @dataclass(frozen=True)
 class Resultado:
     http_status: int
@@ -84,6 +88,9 @@ def _total(resp: cliente.Respuesta, tamano_esperado: int | None) -> int | None:
 
 # HTTP que no se arreglan reintentando el mismo archivo
 HTTP_PERMANENTES = {400, 401, 404, 410}
+# HTTP con que el firewall del portal indica que se excedió el ritmo permitido.
+# Reintentarlos solo prolonga el bloqueo, así que se detiene toda la ejecución.
+HTTP_BLOQUEO = {403, 429}
 
 
 def descargar_archivo(url: str, destino: Path, tamano_esperado: int | None = None,
@@ -112,6 +119,10 @@ def descargar_archivo(url: str, destino: Path, tamano_esperado: int | None = Non
             return Resultado(resp.http_status, tamano, sha,
                              resp.encabezados.get("etag", "").strip('"'))
         except cliente.ErrorCliente as e:
+            if e.http_status in HTTP_BLOQUEO:
+                parcial.unlink(missing_ok=True)
+                raise ErrorBloqueo(f"el portal respondió HTTP {e.http_status} "
+                                   "(límite de descargas)") from e
             if e.http_status in HTTP_PERMANENTES:
                 parcial.unlink(missing_ok=True)
                 raise ErrorPermanente(f"HTTP {e.http_status} en {url}") from e
@@ -153,20 +164,33 @@ def plan(recursos: list[Recurso], carpeta: Path) -> list[tuple[Recurso, str | No
 
 
 def ejecutar(recursos: list[Recurso], catalogo: Catalogo, carpeta: Path,
-             reintentos: int = 5, max_fallas_seguidas: int = 3) -> dict[str, int]:
+             reintentos: int = 5, max_fallas_seguidas: int = 3, pausa_s: float = 0,
+             max_archivos: int | None = None, dormir=time.sleep) -> dict[str, int]:
     """Descarga los recursos pendientes y registra cada intento en el manifiesto.
 
-    Se detiene si fallan `max_fallas_seguidas` archivos seguidos (p. ej. el portal
-    cayó o empezó a bloquear), en lugar de intentar todos los restantes."""
+    - Espera `pausa_s` segundos entre un archivo y el siguiente, para no exceder
+      el límite de uso del portal.
+    - Descarga a lo más `max_archivos` en esta ejecución (por tandas).
+    - Se detiene de inmediato si el portal responde 403/429 (bloqueo), y también si
+      fallan `max_fallas_seguidas` archivos seguidos por otras causas."""
     ruta_manifiesto = carpeta / manifiesto.NOMBRE
     pendientes = [(r, m) for r, m in plan(recursos, carpeta) if m]
     cuenta = {"seleccionados": len(recursos), "al_dia": len(recursos) - len(pendientes),
-              "ok": 0, "error": 0, "abortado": 0}
+              "ok": 0, "error": 0, "abortado": 0, "bloqueado": 0,
+              "pendientes_despues": 0}
+    if max_archivos is not None and len(pendientes) > max_archivos:
+        cuenta["pendientes_despues"] = len(pendientes) - max_archivos
+        pendientes = pendientes[:max_archivos]
+        log.info("Tanda de %d archivo(s); quedarán %d para la siguiente ejecución",
+                 max_archivos, cuenta["pendientes_despues"])
     seguidas = 0
     cliente_http = f"curl {cliente.version_curl()}"
     if cuenta["al_dia"]:
         log.info("%d archivo(s) ya están al día y se omiten", cuenta["al_dia"])
     for i, (r, motivo) in enumerate(pendientes, 1):
+        if i > 1 and pausa_s > 0:
+            log.info("    pausa de %.0f s antes del siguiente archivo", pausa_s)
+            dormir(pausa_s)
         destino = carpeta / r.nombre
         mb = (r.tamano or 0) / 1e6
         log.info("[%d/%d] %s (%.0f MB, %s)", i, len(pendientes), r.nombre, mb, motivo)
@@ -199,12 +223,22 @@ def ejecutar(recursos: list[Recurso], catalogo: Catalogo, carpeta: Path,
             else:
                 cuenta["error"] += 1
                 log.warning("    tamaño descargado %d ≠ catálogo %d", res.tamano, r.tamano)
+        except ErrorBloqueo as e:
+            cuenta["error"] += 1
+            cuenta["bloqueado"] = 1
+            fila["estado"] = f"error: {e}"
+            log.error("    BLOQUEO: %s", e)
         except ErrorDescarga as e:
             cuenta["error"] += 1
             fila["estado"] = f"error: {e}"
             log.error("    ERROR: %s", e)
         fila["duracion_s"] = round((datetime.now(timezone.utc) - inicio).total_seconds(), 1)
         manifiesto.agregar(ruta_manifiesto, fila)
+        if cuenta["bloqueado"]:
+            log.error("Se detiene la descarga: el portal limitó el acceso. Espera un rato "
+                      "(suele levantarse en minutos u horas) y vuelve a correr el comando; "
+                      "considera aumentar la pausa entre archivos.")
+            break
         seguidas = 0 if fila["estado"] == "ok" else seguidas + 1
         if max_fallas_seguidas and seguidas >= max_fallas_seguidas:
             cuenta["abortado"] = 1

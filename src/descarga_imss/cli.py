@@ -7,7 +7,7 @@ import os
 import sys
 from datetime import datetime, timezone
 
-from . import __version__, ckan, config, descarga, seleccion
+from . import __version__, ckan, cliente, config, descarga, seleccion
 
 log = logging.getLogger("descarga_imss")
 
@@ -22,6 +22,11 @@ ejemplos:
   descarga-imss asg --periodos 2024-01:2024-06 solo esos meses
   descarga-imss asg --ultimo                   solo el corte más reciente
   descarga-imss asg --verificar                recalcula SHA-256 contra el manifiesto
+  descarga-imss asg --todo --max-archivos 30   por tandas de 30 archivos
+  descarga-imss asg --todo --pausa 300         5 minutos entre archivos
+
+códigos de salida: 0 bien, 1 algún archivo falló, 2 error de configuración,
+3 el portal limitó el acceso (403/429): esperar y volver a correr
 """
 
 
@@ -49,6 +54,11 @@ def _argumentos(argv=None) -> argparse.Namespace:
     asg.add_argument("--destino", help="carpeta de destino (anula config.toml)")
     asg.add_argument("--config", help="ruta a config.toml")
     asg.add_argument("--reintentos", type=int, default=5, help="por archivo (default 5)")
+    asg.add_argument("--pausa", type=float, metavar="SEG",
+                     help="segundos de espera entre archivos (anula config.toml; "
+                          f"default {config.PAUSA_DEFAULT:.0f})")
+    asg.add_argument("--max-archivos", type=int, metavar="N",
+                     help="descargar a lo más N archivos en esta ejecución")
     return p.parse_args(argv)
 
 
@@ -113,12 +123,30 @@ def main(argv=None) -> int:
             log.info("Seleccionados %d; por descargar %d (%.1f GB)",
                      len(elegidos), len(pendientes), faltan / 1e9)
             config.preparar_destino(cfg, faltan)
-            cuenta = descarga.ejecutar(elegidos, catalogo, cfg.destino, args.reintentos)
+            pausa = args.pausa if args.pausa is not None else cfg.pausa_entre_archivos_s
+            log.info("Pausa entre archivos: %.0f s", pausa)
+            cuenta = descarga.ejecutar(elegidos, catalogo, cfg.destino, args.reintentos,
+                                       pausa_s=pausa, max_archivos=args.max_archivos)
+        motivo = (" (detenido: el portal limitó el acceso)" if cuenta["bloqueado"]
+                  else " (detenido por fallas)" if cuenta["abortado"] else "")
         log.info("Terminado%s: %d descargados, %d ya al día, %d con error",
-                 " (detenido por fallas)" if cuenta["abortado"] else "",
-                 cuenta["ok"], cuenta["al_dia"], cuenta["error"])
+                 motivo, cuenta["ok"], cuenta["al_dia"], cuenta["error"])
+        if cuenta["pendientes_despues"]:
+            log.info("Quedan %d archivo(s) para la siguiente tanda",
+                     cuenta["pendientes_despues"])
         log.info("Manifiesto: %s", cfg.destino / descarga.manifiesto.NOMBRE)
+        if cuenta["bloqueado"]:
+            return 3
         return 1 if cuenta["error"] else 0
+    except cliente.ErrorCliente as e:
+        if not log.handlers:
+            _configurar_bitacora(None)
+        if e.http_status in descarga.HTTP_BLOQUEO or "403" in str(e):
+            log.error("El portal limitó el acceso al consultar el catálogo (%s). Espera un "
+                      "rato y vuelve a intentar.", e)
+            return 3
+        log.error("ERROR al consultar el portal: %s", e)
+        return 2
     except (config.ErrorConfig, seleccion.ErrorSeleccion, descarga.ErrorDescarga) as e:
         if not log.handlers:
             _configurar_bitacora(None)
